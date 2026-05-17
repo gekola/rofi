@@ -102,6 +102,52 @@ static void rofi_icon_fetch_entry_free(gpointer data);
  */
 IconFetcher *rofi_icon_fetcher_data = NULL;
 
+static cairo_surface_t *
+rofi_icon_fetcher_get_surface_from_pixbuf(GdkPixbuf *pixbuf);
+
+/* SVG files are rendered via librsvg which uses cairo/pixman internally.
+ * Pixman's gradient scanline code races with the main thread's UI rendering.
+ * Fix: dispatch SVG loading to the GLib main context so it runs on the same
+ * thread as all other cairo operations, fully serialized. */
+typedef struct {
+  IconFetcherEntry *sentry;
+  char *icon_path;
+  int width;
+  int height;
+} SvgRenderRequest;
+
+static gboolean rofi_icon_fetcher_svg_render_main(gpointer user_data) {
+  SvgRenderRequest *req = user_data;
+
+  GError *error = NULL;
+  GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(req->icon_path, req->width,
+                                                     req->height, TRUE, &error);
+  if (error != NULL && g_error_matches(error, GDK_PIXBUF_ERROR,
+                                       GDK_PIXBUF_ERROR_INCOMPLETE_ANIMATION)) {
+    g_clear_error(&error);
+  }
+
+  cairo_surface_t *icon_surf = NULL;
+  if (error != NULL) {
+    g_warning("Failed to load SVG: |%s| %s", req->icon_path, error->message);
+    g_error_free(error);
+    if (pb) {
+      g_object_unref(pb);
+    }
+  } else if (pb) {
+    icon_surf = rofi_icon_fetcher_get_surface_from_pixbuf(pb);
+    g_object_unref(pb);
+  }
+
+  g_atomic_pointer_set(&req->sentry->surface, icon_surf);
+  g_atomic_int_set(&req->sentry->query_done, TRUE);
+  rofi_view_reload();
+
+  g_free(req->icon_path);
+  g_free(req);
+  return G_SOURCE_REMOVE;
+}
+
 static void rofi_icon_fetcher_load_thumbnailers(const gchar *path) {
   gchar *thumb_path = g_build_filename(path, "thumbnailers", NULL);
 
@@ -716,6 +762,19 @@ static void rofi_icon_fetcher_worker(thread_state *sdata,
     width *= sentry->scale;
   if (height > 0)
     height *= sentry->scale;
+
+  const char *icon_ext = strrchr(icon_path, '.');
+  if (icon_ext != NULL && (g_ascii_strcasecmp(icon_ext, ".svg") == 0 ||
+                           g_ascii_strcasecmp(icon_ext, ".svgz") == 0)) {
+    SvgRenderRequest *req = g_new(SvgRenderRequest, 1);
+    req->sentry = sentry;
+    req->icon_path = g_strdup(icon_path);
+    req->width = width;
+    req->height = height;
+    g_free(icon_path_);
+    g_main_context_invoke(NULL, rofi_icon_fetcher_svg_render_main, req);
+    return;
+  }
 
   GError *error = NULL;
   GdkPixbuf *pb =
